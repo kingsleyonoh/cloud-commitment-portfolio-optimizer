@@ -71,7 +71,12 @@ export function templateTokens(template: string): readonly string[] {
 function stringToken(snapshot: Record<string, unknown>, token: string): string {
   let value: unknown = snapshot;
   for (const segment of token.split(".")) {
-    if (!value || typeof value !== "object" || Array.isArray(value) || !(segment in value)) {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      !Object.hasOwn(value, segment)
+    ) {
       throw tokenMissing(token);
     }
     value = (value as Record<string, unknown>)[segment];

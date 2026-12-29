@@ -220,6 +220,7 @@ function applicationOptions(
       emitApprovalDecidedNotification(notificationsService, tenantId, approval),
   });
   const importsService = createImportsService(importsRepository, objectStore, logger, {
+    maxImportSizeBytes: (config.imports?.maxSizeMb ?? 1024) * 1024 * 1024,
     onImportProcessed: ({ tenantId, batch }) =>
       emitImportProcessedEvents(notificationsService, integrationsService, tenantId, batch),
   });

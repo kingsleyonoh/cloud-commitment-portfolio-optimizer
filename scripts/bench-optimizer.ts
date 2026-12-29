@@ -1,4 +1,5 @@
 import { buildBacktestArtifact } from "../core/backtests/backtest-worker.js";
+import { parseAwsCurCsvImport } from "../core/imports/aws-cur-csv-parser.js";
 import { optimizeAwsComputeSavingsPlan } from "../core/optimizer-runs/optimizer-worker.js";
 import type { BacktestUsageMonth, BacktestWorkerRun } from "../core/backtests/backtests-types.js";
 import type {
@@ -8,9 +9,12 @@ import type {
 
 const LINE_ITEMS = 1_000_000;
 const OPTIMIZER_CANDIDATES = 10_000;
+const MULTI_REGION_FORECAST_POINTS = 600;
+const CUR_IMPORT_ROWS = 25_000;
 const ITERATIONS = 25;
 const REPLAY_LIMIT_MS = 60_000;
 const OPTIMIZER_P95_LIMIT_MS = 30_000;
+const CUR_PARSE_LIMIT_MS = 10_000;
 
 const replayInput = makeReplayInput(LINE_ITEMS);
 const replayStart = performance.now();
@@ -42,6 +46,24 @@ for (let index = 0; index < ITERATIONS; index += 1) {
 optimizerDurations.sort((left, right) => left - right);
 const optimizerP95Ms = optimizerDurations[Math.ceil(optimizerDurations.length * 0.95) - 1] ?? 0;
 
+const multiRegionInput = makeMultiRegionOptimizerInput(
+  OPTIMIZER_CANDIDATES,
+  MULTI_REGION_FORECAST_POINTS,
+);
+const multiRegionStart = performance.now();
+const multiRegionCandidates = optimizeAwsComputeSavingsPlan(
+  multiRegionInput.run,
+  multiRegionInput.snapshot,
+  multiRegionInput.forecast,
+  multiRegionInput.priceItems,
+);
+const multiRegionMs = performance.now() - multiRegionStart;
+
+const curPayload = makeAwsCurCsvPayload(CUR_IMPORT_ROWS);
+const curStart = performance.now();
+const curParsed = parseAwsCurCsvImport(curPayload.bytes, "aws", curPayload.controlTotals);
+const curMs = performance.now() - curStart;
+
 const result = {
   replay: {
     line_items: replayArtifact.metrics.source_line_items,
@@ -57,10 +79,31 @@ const result = {
     limit_ms: OPTIMIZER_P95_LIMIT_MS,
     pass: optimizerP95Ms < OPTIMIZER_P95_LIMIT_MS,
   },
+  optimizer_multi_region: {
+    candidate_items: multiRegionCandidates.length,
+    forecast_points: MULTI_REGION_FORECAST_POINTS,
+    duration_ms: round(multiRegionMs),
+    limit_ms: OPTIMIZER_P95_LIMIT_MS,
+    pass: multiRegionMs < OPTIMIZER_P95_LIMIT_MS,
+  },
+  aws_cur_csv_parse: {
+    rows: CUR_IMPORT_ROWS,
+    kind: curParsed.kind,
+    duration_ms: round(curMs),
+    limit_ms: CUR_PARSE_LIMIT_MS,
+    pass: curParsed.kind === "parsed" && curMs < CUR_PARSE_LIMIT_MS,
+  },
 };
 console.log(JSON.stringify(result));
 
-if (!result.replay.pass || !result.optimizer.pass) process.exitCode = 1;
+if (
+  !result.replay.pass ||
+  !result.optimizer.pass ||
+  !result.optimizer_multi_region.pass ||
+  !result.aws_cur_csv_parse.pass
+) {
+  process.exitCode = 1;
+}
 
 function makeReplayInput(lineItems: number): {
   run: BacktestWorkerRun;
@@ -157,6 +200,69 @@ function makeOptimizerInput(candidateCount: number): {
       upfrontCents: "0",
       coverageRules: { service_code: "AmazonEC2" },
     })),
+  };
+}
+
+function makeMultiRegionOptimizerInput(candidateCount: number, forecastPointCount: number) {
+  const base = makeOptimizerInput(candidateCount);
+  const regions = ["us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-southeast-1"];
+  const services = ["AmazonEC2", "AWSLambda", "AmazonECS", "AmazonEKS"];
+  return {
+    ...base,
+    forecast: {
+      forecast_points: Array.from({ length: forecastPointCount }, (_, index) => ({
+        month: `2026-${String((index % 12) + 1).padStart(2, "0")}`,
+        provider: "aws",
+        service_code: services[index % services.length]!,
+        region: regions[index % regions.length]!,
+        forecast_on_demand_cost_cents: String(600_000 + (index % 24) * 1_500),
+      })),
+    },
+    priceItems: Array.from({ length: candidateCount }, (_, index) => ({
+      sku: `csp-mr-${index}`,
+      region: regions[index % regions.length]!,
+      termMonths: 12 as const,
+      paymentOption: "no_upfront" as const,
+      hourlyRateCents: "600",
+      upfrontCents: "0",
+      coverageRules: { service_code: services[index % services.length]! },
+    })),
+  };
+}
+
+function makeAwsCurCsvPayload(rowCount: number) {
+  const header = [
+    "lineItem/UsageAccountId",
+    "lineItem/ProductCode",
+    "lineItem/UsageType",
+    "product/region",
+    "lineItem/UsageStartDate",
+    "lineItem/UsageEndDate",
+    "lineItem/UsageAmount",
+    "lineItem/UsageUnit",
+    "pricing/publicOnDemandCost",
+    "lineItem/UnblendedCost",
+    "resourceTags/user:Environment",
+  ].join(",");
+  const lines = [header];
+  const row =
+    "123456789012,AmazonEC2,BoxUsage:m6i.large,us-east-1,2026-01-01T00:00:00Z,2026-01-01T01:00:00Z,1.00000000,Hrs,1.00,1.00,prod";
+  for (let index = 0; index < rowCount; index += 1) lines.push(row);
+  return {
+    bytes: Buffer.from(`${lines.join("\n")}\n`, "utf8"),
+    controlTotals: [
+      {
+        provider: "aws" as const,
+        serviceCode: "AmazonEC2",
+        region: "us-east-1",
+        month: "2026-01",
+        lineCount: String(rowCount),
+        usageQuantity: `${rowCount}.00000000`,
+        onDemandCostCents: String(rowCount * 100),
+        realizedCostCents: String(rowCount * 100),
+        commitmentAppliedCents: "0",
+      },
+    ],
   };
 }
 

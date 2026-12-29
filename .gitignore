@@ -27,10 +27,19 @@ pnpm-debug.log*
 
 # Environment / secrets
 .env
+.env*
 .env.*
 !.env.example
 *.pem
+**/*.pem
 *.key
+**/*.key
+**/credentials.json
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
 
 # AI Workflow System (proprietary — do not publish)
 .agent/workflows/

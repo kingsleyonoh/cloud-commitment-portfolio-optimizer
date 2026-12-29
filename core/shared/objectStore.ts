@@ -16,9 +16,13 @@ export interface ObjectStoreHealth {
   code?: string;
 }
 
+export interface ObjectStoreReadOptions {
+  maxBytes?: number;
+}
+
 export interface ObjectStore {
   put(key: string, bytes: Uint8Array): Promise<void>;
-  get(key: string): Promise<Buffer>;
+  get(key: string, options?: ObjectStoreReadOptions): Promise<Buffer>;
   delete(key: string): Promise<void>;
   health(): Promise<ObjectStoreHealth>;
   close(): Promise<void>;
@@ -39,7 +43,7 @@ export function createLocalObjectStore(rootPath: string): ObjectStore {
   const state: LocalObjectStoreState = { closed: false, root: resolve(rootPath) };
   return {
     put: (key, bytes) => putLocalObject(state, key, bytes),
-    get: (key) => getLocalObject(state, key),
+    get: (key, options) => getLocalObject(state, key, options),
     delete: (key) => deleteLocalObject(state, key),
     health: () => localObjectHealth(state),
     close: async () => {
@@ -66,10 +70,17 @@ async function putLocalObject(
   }
 }
 
-async function getLocalObject(state: LocalObjectStoreState, key: string): Promise<Buffer> {
+async function getLocalObject(
+  state: LocalObjectStoreState,
+  key: string,
+  options?: ObjectStoreReadOptions,
+): Promise<Buffer> {
   assertOpen(state.closed);
   try {
-    return await readObjectFile(await resolveExistingObjectPath(state.root, key));
+    return await readObjectFile(
+      await resolveExistingObjectPath(state.root, key),
+      options?.maxBytes,
+    );
   } catch (error) {
     if (isMissingFile(error)) throw objectNotFound();
     throw error;
@@ -91,7 +102,9 @@ async function localObjectHealth(state: LocalObjectStoreState): Promise<ObjectSt
   return { ready: true };
 }
 
-async function readObjectFile(path: string): Promise<Buffer> {
+const READ_CHUNK_BYTES = 64 * 1024;
+
+async function readObjectFile(path: string, maxBytes?: number): Promise<Buffer> {
   const noFollow =
     "O_NOFOLLOW" in constants
       ? (constants as typeof constants & { O_NOFOLLOW: number }).O_NOFOLLOW
@@ -99,13 +112,45 @@ async function readObjectFile(path: string): Promise<Buffer> {
   const file = await open(path, constants.O_RDONLY | noFollow);
   try {
     const [opened, current] = await Promise.all([file.stat(), lstat(path)]);
-    if (current.isSymbolicLink() || opened.dev !== current.dev || opened.ino !== current.ino) {
+    if (
+      current.isSymbolicLink() ||
+      !opened.isFile() ||
+      opened.dev !== current.dev ||
+      opened.ino !== current.ino
+    ) {
       throw objectPathChanged();
+    }
+    if (maxBytes !== undefined) {
+      if (opened.size > maxBytes) {
+        throw objectTooLarge();
+      }
+      return await readBoundedFile(file, maxBytes);
     }
     return await file.readFile();
   } finally {
     await file.close();
   }
+}
+
+async function readBoundedFile(
+  file: Awaited<ReturnType<typeof open>>,
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const remaining = maxBytes - total;
+    const chunkSize = Math.min(READ_CHUNK_BYTES, remaining + 1);
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const { bytesRead } = await file.read(buffer, 0, chunkSize, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw objectTooLarge();
+    }
+    chunks.push(bytesRead === chunkSize ? buffer : buffer.subarray(0, bytesRead));
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
 }
 
 async function verifyWritable(root: string): Promise<void> {
@@ -141,6 +186,14 @@ function objectNotFound(): AppError {
     code: "OBJECT_NOT_FOUND",
     message: "The requested object does not exist.",
     statusCode: 404,
+  });
+}
+
+function objectTooLarge(): AppError {
+  return new AppError({
+    code: "OBJECT_TOO_LARGE",
+    message: "The requested object exceeds the maximum allowed size.",
+    statusCode: 413,
   });
 }
 

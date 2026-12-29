@@ -40,6 +40,12 @@ const SECRET_ASSIGNMENT =
   /\b(authorization|cookie|credential|password|passwd|secret|token|api.?key|client.?secret|private.?key)(\s*(?:=|:)\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/giu;
 const VERSIONED_API_KEY = /\b[a-z][a-z0-9]{0,15}_live_v1_[A-Za-z0-9_-]{43}\b/gu;
 const STORED_API_KEY_HASH = /\b[0-9a-f]{64}\b/giu;
+const PEM_PRIVATE_KEY_BLOCK =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gu;
+const JWT_TOKEN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu;
+const PROVIDER_SECRET =
+  /\b(?:sk_live_|sk_test_|pk_live_|pk_test_|sk-ant-|sk-proj-|ghp_|gho_|github_pat_|glpat-|xox[baprs]-|AIza)[A-Za-z0-9_-]{8,}\b|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu;
+const MAX_REDACTION_DEPTH = 16;
 
 export function createLogger(options: LoggerOptions = {}): Logger {
   const state: LoggerState = {
@@ -109,32 +115,53 @@ async function closeLoggerState(state: LoggerState): Promise<void> {
 }
 
 function redactRecord(input: LogAttributes): Record<string, unknown> {
-  return redactObject(input, new WeakSet<object>());
+  return redactObject(input, new WeakSet<object>(), 0);
 }
 
-function redactObject(input: object, seen: WeakSet<object>): Record<string, unknown> {
+function redactObject(
+  input: object,
+  seen: WeakSet<object>,
+  depth: number,
+): Record<string, unknown> {
   if (seen.has(input)) return { circular: "[REDACTED]" };
+  if (depth >= MAX_REDACTION_DEPTH) return { truncated: "[MAX_DEPTH]" };
   seen.add(input);
-  const output: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(input)) {
-    output[key] = SENSITIVE_KEY.test(key) ? "[REDACTED]" : redactValue(value, seen);
+  try {
+    const output: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(input)) {
+      output[key] = SENSITIVE_KEY.test(key) ? "[REDACTED]" : redactValue(value, seen, depth + 1);
+    }
+    return output;
+  } finally {
+    seen.delete(input);
   }
-  return output;
 }
 
-function redactValue(value: unknown, seen: WeakSet<object>): unknown {
+function redactValue(value: unknown, seen: WeakSet<object>, depth: number): unknown {
   if (value instanceof Error) return { name: value.name, message: "[REDACTED_ERROR]" };
   if (typeof value === "string") return redactString(value);
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, seen));
-  if (value && typeof value === "object") return redactObject(value, seen);
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return "[REDACTED]";
+    if (depth >= MAX_REDACTION_DEPTH) return "[MAX_DEPTH]";
+    seen.add(value);
+    try {
+      return value.map((item) => redactValue(item, seen, depth + 1));
+    } finally {
+      seen.delete(value);
+    }
+  }
+  if (value && typeof value === "object") return redactObject(value, seen, depth);
   return value;
 }
 
 function redactString(value: string): string {
   return value
+    .replace(PEM_PRIVATE_KEY_BLOCK, "[REDACTED_PRIVATE_KEY]")
     .replace(CONNECTION_URL, "[REDACTED_URL]")
     .replace(BEARER_VALUE, "[REDACTED]")
+    .replace(JWT_TOKEN, "[REDACTED_JWT]")
     .replace(VERSIONED_API_KEY, "[REDACTED_CREDENTIAL]")
+    .replace(PROVIDER_SECRET, "[REDACTED_CREDENTIAL]")
     .replace(STORED_API_KEY_HASH, "[REDACTED_HASH]")
     .replace(SECRET_ASSIGNMENT, "$1$2[REDACTED]");
 }

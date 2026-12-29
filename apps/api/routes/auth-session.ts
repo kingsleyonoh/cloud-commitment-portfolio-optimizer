@@ -208,8 +208,9 @@ function assertFormMedia(contentType: string | undefined): void {
 function parseFormBody(body: string | Buffer): Record<string, unknown> {
   const raw = Buffer.isBuffer(body) ? body.toString("utf8") : body;
   const parsed = new URLSearchParams(raw);
-  const result: Record<string, unknown> = {};
+  const result = Object.create(null) as Record<string, unknown>;
   for (const [key, value] of parsed) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (Object.hasOwn(result, key)) {
       result[key] = [result[key], value];
     } else {

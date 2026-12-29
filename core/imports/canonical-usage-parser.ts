@@ -1,6 +1,6 @@
-import { parquetReadObjects } from "hyparquet";
+import { parquetMetadata, parquetReadObjects } from "hyparquet";
 
-import { parseCsv } from "./csv.js";
+import { CsvRowLimitError, parseCsv } from "./csv.js";
 import type { ImportControlTotal, ImportParseResult, UsageLineItemInput } from "./imports-types.js";
 
 const REQUIRED_COLUMNS = [
@@ -21,44 +21,133 @@ const REQUIRED_COLUMNS = [
 const REQUIRED_COLUMN_SET: ReadonlySet<string> = new Set(REQUIRED_COLUMNS);
 const DECIMAL_8_PATTERN = /^(?:0|[1-9][0-9]{0,19})\.[0-9]{8}$/u;
 const UNSIGNED_INTEGER_PATTERN = /^(?:0|[1-9][0-9]{0,18})$/u;
+const DEFAULT_MAX_IMPORT_ROWS = 100_000;
+const MAX_TAGS_JSON_LENGTH = 16_384;
+const FORBIDDEN_TAG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export interface CanonicalImportParseOptions {
+  maxRows?: number;
+}
 
 export async function parseCanonicalUsageImport(
   bytes: Buffer,
   accountProvider: "aws" | "azure" | "gcp",
   controlTotals: readonly ImportControlTotal[],
   format: "csv" | "parquet" | "json_api_snapshot" | "manual_override",
+  options: CanonicalImportParseOptions = {},
 ): Promise<ImportParseResult> {
+  const maxRows = options.maxRows ?? DEFAULT_MAX_IMPORT_ROWS;
   if (format === "csv") {
-    return parseCanonicalCsvImport(bytes, accountProvider, controlTotals);
+    return parseCanonicalCsvImport(bytes, accountProvider, controlTotals, maxRows);
   }
   if (format === "parquet") {
-    return parseCanonicalRows(
-      await readParquetRows(bytes),
-      accountProvider,
-      controlTotals,
-      "Canonical Parquet",
-    );
+    return parseCanonicalParquetImport(bytes, accountProvider, controlTotals, maxRows);
   }
-  return parseCanonicalJsonImport(bytes, accountProvider, controlTotals, format);
+  return parseCanonicalJsonImport(bytes, accountProvider, controlTotals, format, maxRows);
 }
 
 function parseCanonicalCsvImport(
   bytes: Buffer,
   accountProvider: "aws" | "azure" | "gcp",
   controlTotals: readonly ImportControlTotal[],
+  maxRows: number,
 ): ImportParseResult {
-  const records = parseCsv(bytes.toString("utf8"));
+  let records: string[][];
+  try {
+    records = parseCsv(bytes.toString("utf8"), { maxRows: maxRows + 1 });
+  } catch (error) {
+    if (error instanceof CsvRowLimitError) {
+      return quarantine(
+        0,
+        "IMPORT_ROW_LIMIT_EXCEEDED",
+        `Canonical CSV exceeds the maximum allowed ${maxRows} rows.`,
+      );
+    }
+    throw error;
+  }
   if (records.length < 2) return quarantine(0, "IMPORT_EMPTY", "Canonical CSV has no usage rows.");
   const [header = [], ...rows] = records;
   const headerValidation = validateHeader(header);
   if (headerValidation.kind === "quarantined") {
     return { ...headerValidation, lineCount: rows.length };
   }
+  const indices = headerIndexMap(header);
+  const parsedRows: UsageLineItemInput[] = [];
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index] ?? [];
+    const parsed = parseIndexedCsvRow(indices, row, index + 1, accountProvider);
+    if (parsed.kind === "quarantined") {
+      return { ...parsed, lineCount: rows.length, parserWarnings: headerValidation.parserWarnings };
+    }
+    parsedRows.push(parsed.row);
+  }
+  const controlValidation = validateControlTotals(parsedRows, controlTotals);
+  if (controlValidation) {
+    return {
+      kind: "quarantined",
+      lineCount: rows.length,
+      errorDetails: controlValidation,
+      parserWarnings: headerValidation.parserWarnings,
+    };
+  }
+  return {
+    kind: "parsed",
+    parsed: Object.freeze({
+      lineCount: rows.length,
+      rows: Object.freeze(parsedRows),
+      parserWarnings: headerValidation.parserWarnings,
+    }),
+  };
+}
+
+async function parseCanonicalParquetImport(
+  bytes: Buffer,
+  accountProvider: "aws" | "azure" | "gcp",
+  controlTotals: readonly ImportControlTotal[],
+  maxRows: number,
+): Promise<ImportParseResult> {
+  const arrayBuffer = toExactArrayBuffer(bytes);
+  let rowCount: bigint;
+  let columnNames: string[];
+  try {
+    const metadata = parquetMetadata(arrayBuffer);
+    rowCount = BigInt(metadata.num_rows);
+    columnNames = metadata.schema
+      .slice(1)
+      .map((element) => element.name)
+      .filter((name): name is string => typeof name === "string" && name.length > 0);
+  } catch {
+    return quarantine(0, "IMPORT_SCHEMA_DRIFT", "Canonical Parquet payload is malformed.");
+  }
+  if (rowCount > BigInt(maxRows)) {
+    return quarantine(
+      0,
+      "IMPORT_ROW_LIMIT_EXCEEDED",
+      `Canonical Parquet exceeds the maximum allowed ${maxRows} rows.`,
+    );
+  }
+  const headerValidation = validateHeader(columnNames);
+  if (headerValidation.kind === "quarantined") {
+    return { ...headerValidation, lineCount: Number(rowCount) };
+  }
+  let rows: readonly Record<string, unknown>[];
+  try {
+    rows = await readParquetRows(arrayBuffer);
+  } catch {
+    return quarantine(0, "IMPORT_SCHEMA_DRIFT", "Canonical Parquet payload could not be decoded.");
+  }
+  if (rows.length > maxRows) {
+    return quarantine(
+      0,
+      "IMPORT_ROW_LIMIT_EXCEEDED",
+      `Canonical Parquet exceeds the maximum allowed ${maxRows} rows.`,
+    );
+  }
   return parseCanonicalRows(
-    rows.map((row) => Object.fromEntries(header.map((name, index) => [name, row[index] ?? ""]))),
+    rows,
     accountProvider,
     controlTotals,
-    "Canonical CSV",
+    "Canonical Parquet",
     headerValidation.parserWarnings,
   );
 }
@@ -68,6 +157,7 @@ function parseCanonicalJsonImport(
   accountProvider: "aws" | "azure" | "gcp",
   controlTotals: readonly ImportControlTotal[],
   format: "json_api_snapshot" | "manual_override",
+  maxRows: number,
 ): ImportParseResult {
   let parsed: unknown;
   try {
@@ -91,6 +181,13 @@ function parseCanonicalJsonImport(
       "Manual overrides accept at most 100 rows.",
     );
   }
+  if (object.rows.length > maxRows) {
+    return quarantine(
+      0,
+      "IMPORT_ROW_LIMIT_EXCEEDED",
+      `Import JSON snapshot exceeds the maximum allowed ${maxRows} rows.`,
+    );
+  }
   return parseCanonicalRows(
     object.rows.map((row) =>
       row && typeof row === "object" ? (row as Record<string, unknown>) : {},
@@ -101,15 +198,72 @@ function parseCanonicalJsonImport(
   );
 }
 
-async function readParquetRows(bytes: Buffer): Promise<readonly Record<string, unknown>[]> {
+function toExactArrayBuffer(bytes: Buffer): ArrayBuffer {
+  if (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+  ) {
+    return bytes.buffer;
+  }
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+async function readParquetRows(
+  arrayBuffer: ArrayBuffer,
+): Promise<readonly Record<string, unknown>[]> {
   const file = {
-    byteLength: bytes.byteLength,
+    byteLength: arrayBuffer.byteLength,
     slice(start: number, end?: number): ArrayBuffer {
-      const view = bytes.subarray(start, end);
-      return new Uint8Array(view).buffer;
+      return arrayBuffer.slice(start, end);
     },
   };
   return (await parquetReadObjects({ file })) as readonly Record<string, unknown>[];
+}
+
+function headerIndexMap(header: readonly string[]): ReadonlyMap<string, number> {
+  const map = new Map<string, number>();
+  for (let index = 0; index < header.length; index += 1) {
+    const column = header[index]!;
+    if (!map.has(column)) map.set(column, index);
+  }
+  return map;
+}
+
+function parseIndexedCsvRow(
+  indices: ReadonlyMap<string, number>,
+  row: readonly string[],
+  line: number,
+  accountProvider: "aws" | "azure" | "gcp",
+):
+  | Readonly<{ kind: "parsed"; row: UsageLineItemInput }>
+  | Readonly<{
+      kind: "quarantined";
+      errorDetails: Record<string, unknown>;
+      parserWarnings: readonly Record<string, unknown>[];
+    }> {
+  const value = (column: (typeof REQUIRED_COLUMNS)[number]) => {
+    const idx = indices.get(column);
+    return idx === undefined ? "" : (row[idx] ?? "");
+  };
+  return parseUsageValues(
+    {
+      provider: value("provider"),
+      service_code: value("service_code"),
+      sku: value("sku"),
+      region: value("region"),
+      usage_start: value("usage_start"),
+      usage_end: value("usage_end"),
+      usage_quantity: value("usage_quantity"),
+      usage_unit: value("usage_unit"),
+      on_demand_cost_cents: value("on_demand_cost_cents"),
+      realized_cost_cents: value("realized_cost_cents"),
+      commitment_applied_cents: value("commitment_applied_cents"),
+      tags: value("tags"),
+    },
+    line,
+    accountProvider,
+  );
 }
 
 function validateHeader(header: readonly string[]):
@@ -172,6 +326,20 @@ function parseCanonicalRows(
 }
 
 function parseUsageRow(
+  row: Record<string, unknown>,
+  line: number,
+  accountProvider: "aws" | "azure" | "gcp",
+):
+  | Readonly<{ kind: "parsed"; row: UsageLineItemInput }>
+  | Readonly<{
+      kind: "quarantined";
+      errorDetails: Record<string, unknown>;
+      parserWarnings: readonly Record<string, unknown>[];
+    }> {
+  return parseUsageValues(row, line, accountProvider);
+}
+
+function parseUsageValues(
   row: Record<string, unknown>,
   line: number,
   accountProvider: "aws" | "azure" | "gcp",
@@ -321,9 +489,20 @@ function parseTags(value: unknown): Record<string, unknown> | null {
   try {
     const parsed: unknown = typeof value === "string" ? JSON.parse(value) : value;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const encoded = JSON.stringify(parsed);
-    if (/password|secret|token|credential/iu.test(encoded)) return null;
-    return Object.freeze({ ...(parsed as Record<string, unknown>) });
+    const record = parsed as Record<string, unknown>;
+    const sanitized: Record<string, unknown> = {};
+    for (const key of Object.keys(record)) {
+      if (FORBIDDEN_TAG_KEYS.has(key)) return null;
+      sanitized[key] = record[key];
+    }
+    const encoded = JSON.stringify(sanitized);
+    if (
+      encoded.length > MAX_TAGS_JSON_LENGTH ||
+      /password|secret|token|credential/iu.test(encoded)
+    ) {
+      return null;
+    }
+    return Object.freeze(sanitized);
   } catch {
     return null;
   }

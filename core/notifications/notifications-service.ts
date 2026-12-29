@@ -140,18 +140,19 @@ async function emitNotification(
     ),
   );
   const created: NotificationRecord[] = [];
+  let rendered: { title: string; body: string } | undefined;
   for (const recipient of recipients) {
     const preferences = await safe(() => repository.listPreferences(event.tenantId, recipient.id));
     if (!notificationEnabled(preferences, event)) continue;
-    const rendered = renderNotificationTemplate(template, event);
+    const message = (rendered ??= renderNotificationTemplate(template, event));
     const row = await safe(() =>
       repository.createForRecipient(
         event.tenantId,
         recipient.id,
         event,
         templateId,
-        rendered.title,
-        rendered.body,
+        message.title,
+        message.body,
       ),
     );
     if (row) created.push(row);

@@ -14,6 +14,8 @@ const MONTH_PATTERN = /^[0-9]{4}-(?:0[1-9]|1[0-2])$/u;
 const DECIMAL_8_PATTERN = /^(?:0|[1-9][0-9]{0,19})\.[0-9]{8}$/u;
 const UNSIGNED_INTEGER_PATTERN = /^(?:0|[1-9][0-9]{0,18})$/u;
 
+const MAX_CONTROL_TOTALS = 1_000;
+
 export function parseImportCreateBody(body: unknown): ImportCreateInput {
   const object = closedRecord(body);
   rejectUnknown(
@@ -26,7 +28,8 @@ export function parseImportCreateBody(body: unknown): ImportCreateInput {
     !isAllowedSourceFormat(source, format) ||
     typeof object.object_uri !== "string" ||
     typeof object.cloud_account_id !== "string" ||
-    !Array.isArray(object.control_totals)
+    !Array.isArray(object.control_totals) ||
+    object.control_totals.length > MAX_CONTROL_TOTALS
   ) {
     throw invalid();
   }

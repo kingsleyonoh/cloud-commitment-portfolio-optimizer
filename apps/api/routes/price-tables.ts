@@ -101,6 +101,7 @@ function registerActivateRoute(app: FastifyInstance, runtime: PriceTablesRuntime
   app.post<{ Params: { id: string }; Body: unknown }>(
     "/api/price-tables/:id/activate",
     {
+      bodyLimit: 1024,
       preHandler: protectedBoundary(
         app,
         runtime,

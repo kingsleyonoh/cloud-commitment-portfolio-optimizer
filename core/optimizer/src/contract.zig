@@ -119,13 +119,21 @@ fn compute(case: std.json.Value) !Evaluation {
     const upfront_cost_cents = try integerField(inputs, "upfront_cost_cents");
     const term_months = try integerField(inputs, "term_months");
     const liquidity_penalty_bps = try integerField(inputs, "liquidity_penalty_bps");
-    const gross_savings_cents = on_demand_cost_cents - commitment_effective_cost_cents;
-    const unused_waste_cents = @max(@as(i128, 0), committed_capacity_cents - eligible_usage_cents);
-    const upfront_amortization_cents = divRoundHalfUp(upfront_cost_cents, term_months);
-    const liquidity_penalty_cents = divRoundHalfUp(upfront_cost_cents * liquidity_penalty_bps, 10_000);
-    const net_savings_cents = gross_savings_cents - unused_waste_cents - upfront_amortization_cents - liquidity_penalty_cents;
+    const gross_savings_cents = try std.math.sub(i128, on_demand_cost_cents, commitment_effective_cost_cents);
+    const capacity_delta = try std.math.sub(i128, committed_capacity_cents, eligible_usage_cents);
+    const unused_waste_cents = @max(@as(i128, 0), capacity_delta);
+    const upfront_amortization_cents = try divRoundHalfUp(upfront_cost_cents, term_months);
+    const penalty_numerator = try std.math.mul(i128, upfront_cost_cents, liquidity_penalty_bps);
+    const liquidity_penalty_cents = try divRoundHalfUp(penalty_numerator, 10_000);
+    const after_waste = try std.math.sub(i128, gross_savings_cents, unused_waste_cents);
+    const after_amortization = try std.math.sub(i128, after_waste, upfront_amortization_cents);
+    const net_savings_cents = try std.math.sub(i128, after_amortization, liquidity_penalty_cents);
+    const downside_loss_cents = if (net_savings_cents < 0)
+        try std.math.negate(net_savings_cents)
+    else
+        0;
     return .{
-        .downside_loss_cents = @max(@as(i128, 0), -net_savings_cents),
+        .downside_loss_cents = downside_loss_cents,
         .gross_savings_cents = gross_savings_cents,
         .liquidity_penalty_cents = liquidity_penalty_cents,
         .net_savings_cents = net_savings_cents,
@@ -142,8 +150,10 @@ fn stringField(object: std.json.ObjectMap, key: []const u8) []const u8 {
     return object.get(key).?.string;
 }
 
-fn divRoundHalfUp(numerator: i128, denominator: i128) i128 {
-    return @divTrunc(numerator + @divTrunc(denominator, 2), denominator);
+fn divRoundHalfUp(numerator: i128, denominator: i128) !i128 {
+    if (denominator <= 0) return error.InvalidRequest;
+    const adjusted = try std.math.add(i128, numerator, @divTrunc(denominator, 2));
+    return @divTrunc(adjusted, denominator);
 }
 
 fn invalid(allocator: std.mem.Allocator, code: []const u8) !Outcome {

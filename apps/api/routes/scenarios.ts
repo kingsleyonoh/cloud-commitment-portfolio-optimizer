@@ -169,10 +169,11 @@ function registerFormParser(app: FastifyInstance): void {
 }
 
 function parseFormBody(body: string | Buffer): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
+  const result = Object.create(null) as Record<string, unknown>;
   for (const [key, value] of new URLSearchParams(
     Buffer.isBuffer(body) ? body.toString("utf8") : body,
   )) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     result[key] = value;
   }
   return result;
