@@ -64,7 +64,10 @@ export async function bootstrapWorker(
       forecasts: createForecastWorker(createForecastRepository(database.pool), objectStore, {
         minHistoryDays: config.forecasting.minHistoryDays,
       }),
-      optimizers: createOptimizerWorker(createOptimizerRunsRepository(database.pool), objectStore),
+      optimizers: createOptimizerWorker(createOptimizerRunsRepository(database.pool), objectStore, {
+        maxCandidates: config.optimizer?.maxCandidates ?? 10_000,
+        timeoutMs: (config.optimizer?.timeoutSeconds ?? 30) * 1000,
+      }),
       approvals: createApprovalExpiryWorker(approvalsRepository),
       backtests: createBacktestWorker(createBacktestsRepository(database.pool), objectStore),
       adapters: createEcosystemAdaptersService(

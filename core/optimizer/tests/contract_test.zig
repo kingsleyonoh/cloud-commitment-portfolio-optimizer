@@ -26,3 +26,21 @@ test "invalid and noncanonical requests return a secret-safe stable error" {
     try expectOutcome("{\"request_id\":\"secret\",\"command\":\"contract\",\"contract_version\":\"economic-kernel-cli/v1\",\"payload\":{}}\n", 2, expected);
     try expectOutcome("{\"command\":\"contract\",\"command\":\"evaluate\",\"contract_version\":\"economic-kernel-cli/v1\",\"payload\":{},\"request_id\":\"secret\"}\n", 2, expected);
 }
+
+test "arithmetic overflow inputs fail closed without panicking" {
+    const expected = "{\"contract_version\":\"economic-kernel-cli/v1\",\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Request does not match the canonical CLI contract.\"},\"ok\":false,\"request_id\":null}\n";
+    const overflow_input = "{\"command\":\"evaluate\",\"contract_version\":\"economic-kernel-cli/v1\",\"payload\":{\"case\":{\"case_id\":\"overflow-safety-check\",\"case_version\":\"economic-kernel-case/v1\",\"dimensions\":{\"instrument\":\"compute_savings_plan\",\"payment_option\":\"all_upfront\",\"provider\":\"aws\",\"region\":\"us-east-1\",\"tenant_reporting_currency\":\"USD\",\"term_months\":\"12\"},\"expected\":{\"downside_loss_cents\":\"0\",\"gross_savings_cents\":\"0\",\"liquidity_penalty_cents\":\"0\",\"net_savings_cents\":\"0\",\"unused_waste_cents\":\"0\",\"upfront_amortization_cents\":\"0\"},\"inputs\":{\"commitment_effective_cost_cents\":\"0\",\"committed_capacity_cents\":\"0\",\"eligible_usage_cents\":\"0\",\"liquidity_penalty_bps\":\"10000\",\"on_demand_cost_cents\":\"1000\",\"term_months\":\"12\",\"upfront_cost_cents\":\"170141183460469231731687303715884105727\"},\"operation\":\"evaluate\",\"oracle\":{\"owner\":\"phase1-zig-economic-kernel-formulas-rounding\",\"prd_ref\":\"5.5\",\"status\":\"implemented\"},\"units\":{\"commitment_effective_cost_cents\":\"tenant_reporting_currency_minor_unit\",\"committed_capacity_cents\":\"tenant_reporting_currency_minor_unit\",\"eligible_usage_cents\":\"tenant_reporting_currency_minor_unit\",\"liquidity_penalty_bps\":\"basis_points\",\"on_demand_cost_cents\":\"tenant_reporting_currency_minor_unit\",\"term_months\":\"count\",\"upfront_cost_cents\":\"tenant_reporting_currency_minor_unit\"}}},\"request_id\":\"zig-overflow\"}\n";
+    try expectOutcome(overflow_input, 2, expected);
+}
+
+test "deeply nested JSON payloads fail closed without stack overflow" {
+    const expected = "{\"contract_version\":\"economic-kernel-cli/v1\",\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Request does not match the canonical CLI contract.\"},\"ok\":false,\"request_id\":null}\n";
+    var nested = std.ArrayList(u8).init(std.testing.allocator);
+    defer nested.deinit();
+    var i: usize = 0;
+    while (i < 80) : (i += 1) try nested.append('[');
+    i = 0;
+    while (i < 80) : (i += 1) try nested.append(']');
+    try nested.append('\n');
+    try expectOutcome(nested.items, 2, expected);
+}

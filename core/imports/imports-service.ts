@@ -20,8 +20,13 @@ export interface ImportsService {
   get(context: RequestContext, importBatchId: unknown): Promise<ImportBatch>;
 }
 
+const DEFAULT_MAX_IMPORT_SIZE_BYTES = 1024 * 1024 * 1024;
+const DEFAULT_MAX_IMPORT_ROWS = 100_000;
+
 export interface ImportsServiceOptions {
   onImportProcessed?: (input: { tenantId: string; batch: ImportBatchRecord }) => Promise<void>;
+  maxImportSizeBytes?: number;
+  maxImportRows?: number;
 }
 
 export function createImportsService(
@@ -32,7 +37,7 @@ export function createImportsService(
 ): ImportsService {
   return {
     create: (context, body) =>
-      createImport(repository, objectStore, logger, options.onImportProcessed, context, body),
+      createImport(repository, objectStore, logger, options, context, body),
     list: (context, query) => listImports(repository, context, query),
     get: (context, importBatchId) => getImport(repository, context, importBatchId),
   };
@@ -77,7 +82,7 @@ async function createImport(
   repository: ImportsRepository,
   objectStore: ObjectStore,
   logger: Logger,
-  onImportProcessed: ImportsServiceOptions["onImportProcessed"],
+  options: ImportsServiceOptions,
   context: RequestContext,
   body: unknown,
 ): Promise<ImportBatch> {
@@ -87,19 +92,26 @@ async function createImport(
   );
   if (!account) throw notFound();
   if (!account.isActive) throw inactiveAccount();
-  const bytes = await safeObjectRead(() => objectStore.get(input.objectUri));
+  const maxImportSizeBytes = options.maxImportSizeBytes ?? DEFAULT_MAX_IMPORT_SIZE_BYTES;
+  const maxImportRows = options.maxImportRows ?? DEFAULT_MAX_IMPORT_ROWS;
+  const bytes = await safeObjectRead(() =>
+    objectStore.get(input.objectUri, { maxBytes: maxImportSizeBytes }),
+  );
+  if (bytes.byteLength > maxImportSizeBytes) throw importTooLarge();
+  const parseOptions = { maxRows: maxImportRows };
   const parseResult =
     input.source === "aws_cur" && (input.format === "csv" || input.format === "native_cur")
-      ? parseAwsCurCsvImport(bytes, account.provider, input.controlTotals)
+      ? parseAwsCurCsvImport(bytes, account.provider, input.controlTotals, parseOptions)
       : input.source === "synthetic" && input.format === "csv"
-        ? parseSyntheticCsvImport(bytes, account.provider, input.controlTotals)
+        ? parseSyntheticCsvImport(bytes, account.provider, input.controlTotals, parseOptions)
         : input.format === "native_cur"
-          ? parseAwsCurCsvImport(bytes, account.provider, input.controlTotals)
+          ? parseAwsCurCsvImport(bytes, account.provider, input.controlTotals, parseOptions)
           : await parseCanonicalUsageImport(
               bytes,
               account.provider,
               input.controlTotals,
               input.format,
+              parseOptions,
             );
   const batch = await safe(() =>
     repository.createImport({
@@ -109,7 +121,7 @@ async function createImport(
       parseResult,
     }),
   );
-  await runHook(onImportProcessed, { tenantId: context.tenantId, batch });
+  await runHook(options.onImportProcessed, { tenantId: context.tenantId, batch });
   await logImport(logger, context, batch);
   return toImportBatch(batch);
 }
@@ -182,9 +194,19 @@ async function safeObjectRead<T>(operation: () => Promise<T>): Promise<T> {
     return await operation();
   } catch (error) {
     if (error instanceof AppError && error.statusCode === 404) throw missingObject();
+    if (error instanceof AppError && error.statusCode === 413) throw importTooLarge();
     if (error instanceof AppError && error.statusCode === 400) throw error;
     throw unavailable();
   }
+}
+
+function importTooLarge(): AppError {
+  return new AppError({
+    code: "IMPORT_TOO_LARGE",
+    message: "The import object exceeds the configured size limit.",
+    statusCode: 413,
+    details: [],
+  });
 }
 
 function notFound(): AppError {

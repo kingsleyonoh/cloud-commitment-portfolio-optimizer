@@ -59,6 +59,7 @@ function registerCreateRoute(app: FastifyInstance, runtime: UsersRuntime): void 
   app.post<{ Body: unknown }>(
     "/api/users",
     {
+      bodyLimit: 16 * 1024,
       preHandler: protectedBoundary(app, runtime, "POST", "/api/users"),
       schema: {
         body: userCreateBodySchema,
@@ -76,6 +77,7 @@ function registerPatchRoute(app: FastifyInstance, runtime: UsersRuntime): void {
   app.patch<{ Params: { id: string }; Body: unknown }>(
     "/api/users/:id",
     {
+      bodyLimit: 16 * 1024,
       preHandler: protectedBoundary(app, runtime, "PATCH", "/api/users/{id}"),
       schema: {
         params: userPathSchema,

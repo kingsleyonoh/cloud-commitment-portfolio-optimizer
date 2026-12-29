@@ -17,6 +17,106 @@ export interface AdapterHttpClient {
   fetch(input: string, init: RequestInit): Promise<{ status: number; json?: unknown }>;
 }
 
+export interface AdapterHttpClientOptions {
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  fetchImpl?: typeof globalThis.fetch;
+}
+
+export const DEFAULT_ADAPTER_TIMEOUT_MS = 10_000;
+export const DEFAULT_ADAPTER_MAX_RESPONSE_BYTES = 64 * 1024;
+
+export function createDefaultAdapterHttpClient(
+  options: AdapterHttpClientOptions = {},
+): AdapterHttpClient {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_ADAPTER_TIMEOUT_MS;
+  const maxResponseBytes = options.maxResponseBytes ?? DEFAULT_ADAPTER_MAX_RESPONSE_BYTES;
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  return {
+    fetch: async (input, init) => {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      timer.unref?.();
+      const upstreamSignal = init.signal;
+      const onUpstreamAbort = () => controller.abort();
+      if (upstreamSignal) {
+        if (upstreamSignal.aborted) {
+          clearTimeout(timer);
+          controller.abort();
+        } else {
+          upstreamSignal.addEventListener("abort", onUpstreamAbort, { once: true });
+        }
+      }
+      try {
+        const response = await fetchImpl(input, {
+          ...init,
+          redirect: "error",
+          signal: controller.signal,
+        });
+        const json = await readBoundedJson(response, maxResponseBytes);
+        return { status: response.status, json };
+      } catch (error) {
+        if (timedOut) {
+          throw new AdapterTransportError("ADAPTER_REQUEST_TIMEOUT");
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        upstreamSignal?.removeEventListener("abort", onUpstreamAbort);
+      }
+    },
+  };
+}
+
+class AdapterTransportError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(code);
+    this.name = "AdapterTransportError";
+    this.code = code;
+  }
+}
+
+async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+  if (!response.body) {
+    try {
+      const text = await response.text();
+      if (Buffer.byteLength(text, "utf8") > maxBytes) return undefined;
+      return text ? (JSON.parse(text) as unknown) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return undefined;
+  }
+  if (total === 0) return undefined;
+  try {
+    return JSON.parse(Buffer.concat(chunks, total).toString("utf8")) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface EcosystemAdaptersService {
   statuses(): readonly AdapterStatus[];
   enqueueNotificationEvent(input: {
@@ -39,18 +139,7 @@ export interface EcosystemAdaptersService {
 export function createEcosystemAdaptersService(
   repository: EcosystemEventsRepository,
   config: AdapterConfig,
-  http: AdapterHttpClient = {
-    fetch: async (input, init) => {
-      const response = await globalThis.fetch(input, init);
-      let json: unknown;
-      try {
-        json = await response.json();
-      } catch {
-        json = undefined;
-      }
-      return { status: response.status, json };
-    },
-  },
+  http: AdapterHttpClient = createDefaultAdapterHttpClient(),
   setWorkflowExecutionId?: (
     tenantId: string,
     approvalId: string,
@@ -130,6 +219,10 @@ async function processNext(
 ): Promise<{ processed: false } | { processed: true; status: string; eventId: string }> {
   const event = await repository.claimNext(new Date());
   if (!event) return { processed: false };
+  if (!enabledFor(config, event.targetSystem)) {
+    await repository.markFailed(event.id, "ADAPTER_DISABLED");
+    return { processed: true, status: "failed", eventId: event.eventId };
+  }
   try {
     const request = requestFor(config, event);
     const response = await http.fetch(request.url, request.init);
@@ -154,18 +247,31 @@ async function processNext(
       `REMOTE_HTTP_${response.status}`,
     );
     return { processed: true, status: "retrying", eventId: event.eventId };
-  } catch {
+  } catch (error) {
+    const code = error instanceof AdapterTransportError ? error.code : "ADAPTER_REQUEST_FAILED";
     if (event.attemptCount >= 5) {
-      await repository.markFailed(event.id, "ADAPTER_REQUEST_FAILED");
+      await repository.markFailed(event.id, code);
       return { processed: true, status: "failed", eventId: event.eventId };
     }
     await repository.markRetry(
       event.id,
       new Date(Date.now() + backoffMs(event.attemptCount)),
-      "ADAPTER_REQUEST_FAILED",
+      code,
     );
     return { processed: true, status: "retrying", eventId: event.eventId };
   }
+}
+
+function safeTargetUrl(baseUrl: string, path: string): string {
+  const parsed = new URL(path, baseUrl);
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw unavailable("ADAPTER_URL_INVALID");
+  }
+  return parsed.toString();
 }
 
 function requestFor(
@@ -174,7 +280,7 @@ function requestFor(
 ): { url: string; init: RequestInit } {
   if (event.targetSystem === "notification_hub") {
     return {
-      url: new URL("/api/events", config.notificationHub.url).toString(),
+      url: safeTargetUrl(config.notificationHub.url, "/api/events"),
       init: jsonRequest(config.notificationHub.apiKey, event, "notification_hub"),
     };
   }
@@ -182,10 +288,10 @@ function requestFor(
     const workflowId = config.workflowEngine.approvalWorkflowId;
     if (!workflowId) throw unavailable("WORKFLOW_ID_MISSING");
     return {
-      url: new URL(
-        `/api/workflows/${encodeURIComponent(workflowId)}/execute`,
+      url: safeTargetUrl(
         config.workflowEngine.url,
-      ).toString(),
+        `/api/workflows/${encodeURIComponent(workflowId)}/execute`,
+      ),
       init: jsonRequest(config.workflowEngine.apiKey, event, "workflow_engine"),
     };
   }
@@ -208,6 +314,7 @@ function jsonRequest(
         };
   return {
     method: "POST",
+    redirect: "error",
     headers: {
       "content-type": "application/json",
       "x-api-key": apiKey,

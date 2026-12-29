@@ -1,4 +1,4 @@
-import { parseCsv } from "./csv.js";
+import { CsvRowLimitError, parseCsv } from "./csv.js";
 import type { ImportControlTotal, ImportParseResult, UsageLineItemInput } from "./imports-types.js";
 
 const REQUIRED_COLUMNS = [
@@ -22,11 +22,19 @@ const KNOWN_OPTIONAL_COLUMNS: ReadonlySet<string> = new Set([
 const REQUIRED_COLUMN_SET: ReadonlySet<string> = new Set(REQUIRED_COLUMNS);
 const DECIMAL_8_PATTERN = /^(?:0|[1-9][0-9]{0,19})\.[0-9]{8}$/u;
 const MONEY_PATTERN = /^(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,10})?$/u;
+const DEFAULT_MAX_IMPORT_ROWS = 100_000;
+const FORBIDDEN_TAG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const TAG_PREFIX = "resourceTags/user:";
+
+export interface AwsCurImportParseOptions {
+  maxRows?: number;
+}
 
 export function parseAwsCurCsvImport(
   bytes: Buffer,
   accountProvider: "aws" | "azure" | "gcp",
   controlTotals: readonly ImportControlTotal[],
+  options: AwsCurImportParseOptions = {},
 ): ImportParseResult {
   if (accountProvider !== "aws") {
     return quarantine(
@@ -35,16 +43,31 @@ export function parseAwsCurCsvImport(
       "AWS CUR imports require an AWS account.",
     );
   }
-  const records = parseCsv(bytes.toString("utf8"));
+  const maxRows = options.maxRows ?? DEFAULT_MAX_IMPORT_ROWS;
+  let records: string[][];
+  try {
+    records = parseCsv(bytes.toString("utf8"), { maxRows: maxRows + 1 });
+  } catch (error) {
+    if (error instanceof CsvRowLimitError) {
+      return quarantine(
+        0,
+        "IMPORT_ROW_LIMIT_EXCEEDED",
+        `AWS CUR CSV exceeds the maximum allowed ${maxRows} rows.`,
+      );
+    }
+    throw error;
+  }
   if (records.length < 2) return quarantine(0, "IMPORT_EMPTY", "AWS CUR CSV has no usage rows.");
   const [header = [], ...rows] = records;
   const headerValidation = validateHeader(header);
   if (headerValidation.kind === "quarantined")
     return { ...headerValidation, lineCount: rows.length };
 
+  const headerIndex = buildHeaderIndex(header);
+  const tagColumns = extractTagColumns(header, headerIndex);
   const parsedRows: UsageLineItemInput[] = [];
   for (let index = 0; index < rows.length; index += 1) {
-    const parsed = parseUsageRow(header, rows[index] ?? [], index + 2);
+    const parsed = parseUsageRow(headerIndex, tagColumns, rows[index] ?? [], index + 2);
     if (parsed.kind === "quarantined") {
       return { ...parsed, lineCount: rows.length, parserWarnings: headerValidation.parserWarnings };
     }
@@ -95,8 +118,40 @@ function validateHeader(header: readonly string[]):
   };
 }
 
-function parseUsageRow(
+interface TagColumn {
+  readonly name: string;
+  readonly index: number;
+}
+
+function buildHeaderIndex(header: readonly string[]): ReadonlyMap<string, number> {
+  const indexMap = new Map<string, number>();
+  for (let index = 0; index < header.length; index += 1) {
+    const column = header[index]!;
+    if (!indexMap.has(column)) indexMap.set(column, index);
+  }
+  return indexMap;
+}
+
+function extractTagColumns(
   header: readonly string[],
+  headerIndex: ReadonlyMap<string, number>,
+): readonly TagColumn[] {
+  const columns: TagColumn[] = [];
+  const seen = new Set<string>();
+  for (const column of header) {
+    if (!column.startsWith(TAG_PREFIX) || seen.has(column)) continue;
+    seen.add(column);
+    const index = headerIndex.get(column);
+    if (index !== undefined) {
+      columns.push({ name: column.slice(TAG_PREFIX.length), index });
+    }
+  }
+  return columns;
+}
+
+function parseUsageRow(
+  headerIndex: ReadonlyMap<string, number>,
+  tagColumns: readonly TagColumn[],
   row: readonly string[],
   line: number,
 ):
@@ -107,7 +162,10 @@ function parseUsageRow(
       parserWarnings: readonly Record<string, unknown>[];
     }> {
   try {
-    const value = (column: string) => row[header.indexOf(column)] ?? "";
+    const value = (column: string) => {
+      const idx = headerIndex.get(column);
+      return idx === undefined ? "" : (row[idx] ?? "");
+    };
     const usageStart = isoDate(value("lineItem/UsageStartDate"));
     const usageEnd = isoDate(value("lineItem/UsageEndDate"));
     if (!usageStart || !usageEnd || Date.parse(usageEnd) <= Date.parse(usageStart)) {
@@ -121,6 +179,8 @@ function parseUsageRow(
       BigInt(onDemandCostCents) > BigInt(realizedCostCents)
         ? (BigInt(onDemandCostCents) - BigInt(realizedCostCents)).toString()
         : "0";
+    const parsedTags = tags(tagColumns, row);
+    if (!parsedTags) return rowError(line, "tags");
     return {
       kind: "parsed",
       row: Object.freeze({
@@ -135,7 +195,7 @@ function parseUsageRow(
         onDemandCostCents,
         realizedCostCents,
         commitmentAppliedCents,
-        tags: tags(header, row),
+        tags: parsedTags,
       }),
     };
   } catch {
@@ -143,12 +203,17 @@ function parseUsageRow(
   }
 }
 
-function tags(header: readonly string[], row: readonly string[]): Record<string, unknown> {
+function tags(
+  tagColumns: readonly TagColumn[],
+  row: readonly string[],
+): Record<string, unknown> | null {
   const result: Record<string, unknown> = {};
-  for (const column of header) {
-    if (!column.startsWith("resourceTags/user:")) continue;
-    const raw = row[header.indexOf(column)]?.normalize("NFC").trim();
-    if (raw) result[column.slice("resourceTags/user:".length)] = raw;
+  for (const column of tagColumns) {
+    if (FORBIDDEN_TAG_KEYS.has(column.name)) return null;
+    const raw = row[column.index]?.normalize("NFC").trim();
+    if (!raw) continue;
+    if (/password|secret|token|credential/iu.test(`${column.name}:${raw}`)) return null;
+    result[column.name] = raw;
   }
   return Object.freeze(result);
 }

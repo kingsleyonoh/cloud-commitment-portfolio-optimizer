@@ -33,6 +33,7 @@ export function registerApprovalsRoutes(app: FastifyInstance, runtime: Approvals
   app.post<{ Params: { id: string }; Body: Record<string, unknown> }>(
     "/api/recommendations/:id/request-approval",
     {
+      bodyLimit: 16 * 1024,
       preHandler: protectedBoundary(
         app,
         runtime,
@@ -84,6 +85,7 @@ export function registerApprovalsRoutes(app: FastifyInstance, runtime: Approvals
     app.post<{ Params: { id: string }; Body: Record<string, unknown> }>(
       `/api/approvals/:id/${decision}`,
       {
+        bodyLimit: 16 * 1024,
         preHandler: protectedBoundary(
           app,
           runtime,
@@ -194,8 +196,9 @@ function registerFormParser(app: FastifyInstance): void {
 function parseFormBody(body: string | Buffer): Record<string, unknown> {
   const raw = Buffer.isBuffer(body) ? body.toString("utf8") : body;
   const parsed = new URLSearchParams(raw);
-  const result: Record<string, unknown> = {};
+  const result = Object.create(null) as Record<string, unknown>;
   for (const [key, value] of parsed) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (Object.hasOwn(result, key)) {
       result[key] = [result[key], value];
     } else {

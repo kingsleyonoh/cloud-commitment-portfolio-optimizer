@@ -89,9 +89,23 @@ function buildSeasonalNaiveArtifact(
   );
   const dimensions = dimensionsByKey(months);
   const forecast_months = forecastMonths(run.inputWindowEnd, run.horizonMonths);
-  const forecast_points = [...dimensions.entries()].flatMap(([key, history]) =>
-    forecast_months.map((month) => forecastPoint(key, history, month)),
-  );
+  const forecast_points: ForecastPoint[] = [];
+  for (const [key, history] of dimensions) {
+    const [provider, serviceCode, region] = key.split("\u0000") as [string, string, string];
+    const seasonalAverages = buildSeasonalAverages(history);
+    const allHistoryAverage = averageCents(history);
+    for (const month of forecast_months) {
+      const seasonal = seasonalAverages.get(month.slice(5, 7));
+      forecast_points.push({
+        month,
+        provider,
+        service_code: serviceCode,
+        region,
+        forecast_on_demand_cost_cents: seasonal ?? allHistoryAverage,
+        basis: seasonal !== undefined ? "seasonal_month" : "all_history_average",
+      });
+    }
+  }
 
   return {
     schema_version: "forecast_distribution:seasonal_naive:v1",
@@ -143,22 +157,20 @@ function dimensionsByKey(
   return dimensions;
 }
 
-function forecastPoint(
-  key: DimensionKey,
-  history: readonly ForecastUsageMonth[],
-  month: string,
-): ForecastPoint {
-  const seasonal = history.filter((entry) => entry.month.slice(5, 7) === month.slice(5, 7));
-  const basisRows = seasonal.length > 0 ? seasonal : history;
-  const [provider, serviceCode, region] = key.split("\u0000") as [string, string, string];
-  return {
-    month,
-    provider,
-    service_code: serviceCode,
-    region,
-    forecast_on_demand_cost_cents: averageCents(basisRows),
-    basis: seasonal.length > 0 ? "seasonal_month" : "all_history_average",
-  };
+function buildSeasonalAverages(history: readonly ForecastUsageMonth[]): Map<string, string> {
+  const buckets = new Map<string, { total: bigint; count: bigint }>();
+  for (const entry of history) {
+    const calendarMonth = entry.month.slice(5, 7);
+    const current = buckets.get(calendarMonth) ?? { total: 0n, count: 0n };
+    current.total += BigInt(entry.onDemandCostCents);
+    current.count += 1n;
+    buckets.set(calendarMonth, current);
+  }
+  const averages = new Map<string, string>();
+  for (const [calendarMonth, { total, count }] of buckets) {
+    averages.set(calendarMonth, ((total + count / 2n) / count).toString());
+  }
+  return averages;
 }
 
 function averageCents(months: readonly ForecastUsageMonth[]): string {

@@ -5,6 +5,7 @@ import type {
   ImportBatchRecord,
   ImportCreateInput,
   ImportParseResult,
+  UsageLineItemInput,
 } from "./imports-types.js";
 
 export interface ImportCloudAccountRecord {
@@ -123,6 +124,76 @@ async function getCloudAccount(
   return result.rows[0] ? Object.freeze(result.rows[0]) : null;
 }
 
+const USAGE_INSERT_BATCH_SIZE = 500;
+
+async function insertUsageLineItems(
+  client: PoolClient,
+  tenantId: string,
+  batchId: string,
+  cloudAccountId: string,
+  rows: readonly UsageLineItemInput[],
+): Promise<void> {
+  for (let start = 0; start < rows.length; start += USAGE_INSERT_BATCH_SIZE) {
+    const chunk = rows.slice(start, start + USAGE_INSERT_BATCH_SIZE);
+    const providers = new Array<string>(chunk.length);
+    const serviceCodes = new Array<string>(chunk.length);
+    const skus = new Array<string>(chunk.length);
+    const regions = new Array<string>(chunk.length);
+    const usageStarts = new Array<string>(chunk.length);
+    const usageEnds = new Array<string>(chunk.length);
+    const usageQuantities = new Array<string>(chunk.length);
+    const usageUnits = new Array<string>(chunk.length);
+    const onDemandCosts = new Array<string>(chunk.length);
+    const realizedCosts = new Array<string>(chunk.length);
+    const commitmentAppliedCosts = new Array<string>(chunk.length);
+    const tags = new Array<string>(chunk.length);
+    for (let index = 0; index < chunk.length; index += 1) {
+      const row = chunk[index]!;
+      providers[index] = row.provider;
+      serviceCodes[index] = row.serviceCode;
+      skus[index] = row.sku;
+      regions[index] = row.region;
+      usageStarts[index] = row.usageStart;
+      usageEnds[index] = row.usageEnd;
+      usageQuantities[index] = row.usageQuantity;
+      usageUnits[index] = row.usageUnit;
+      onDemandCosts[index] = row.onDemandCostCents;
+      realizedCosts[index] = row.realizedCostCents;
+      commitmentAppliedCosts[index] = row.commitmentAppliedCents;
+      tags[index] = JSON.stringify(row.tags);
+    }
+    await client.query(
+      `INSERT INTO usage_line_items
+         (tenant_id, import_batch_id, cloud_account_id, provider, service_code, sku,
+          region, usage_start, usage_end, usage_quantity, usage_unit,
+          on_demand_cost_cents, realized_cost_cents, commitment_applied_cents, tags)
+       SELECT $1::uuid, $2::uuid, $3::uuid, *
+         FROM unnest(
+           $4::text[], $5::text[], $6::text[], $7::text[],
+           $8::timestamptz[], $9::timestamptz[], $10::numeric[], $11::text[],
+           $12::bigint[], $13::bigint[], $14::bigint[], $15::jsonb[]
+         )`,
+      [
+        tenantId,
+        batchId,
+        cloudAccountId,
+        providers,
+        serviceCodes,
+        skus,
+        regions,
+        usageStarts,
+        usageEnds,
+        usageQuantities,
+        usageUnits,
+        onDemandCosts,
+        realizedCosts,
+        commitmentAppliedCosts,
+        tags,
+      ],
+    );
+  }
+}
+
 async function createImport(
   client: PoolClient,
   input: {
@@ -149,33 +220,13 @@ async function createImport(
   );
   const batchId = batch.rows[0]!.id;
   if (input.parseResult.kind === "parsed") {
-    for (const row of input.parseResult.parsed.rows) {
-      await client.query(
-        `INSERT INTO usage_line_items
-           (tenant_id, import_batch_id, cloud_account_id, provider, service_code, sku,
-            region, usage_start, usage_end, usage_quantity, usage_unit,
-            on_demand_cost_cents, realized_cost_cents, commitment_applied_cents, tags)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz,
-                 $10::numeric, $11, $12::bigint, $13::bigint, $14::bigint, $15::jsonb)`,
-        [
-          input.tenantId,
-          batchId,
-          input.create.cloudAccountId,
-          row.provider,
-          row.serviceCode,
-          row.sku,
-          row.region,
-          row.usageStart,
-          row.usageEnd,
-          row.usageQuantity,
-          row.usageUnit,
-          row.onDemandCostCents,
-          row.realizedCostCents,
-          row.commitmentAppliedCents,
-          JSON.stringify(row.tags),
-        ],
-      );
-    }
+    await insertUsageLineItems(
+      client,
+      input.tenantId,
+      batchId,
+      input.create.cloudAccountId,
+      input.parseResult.parsed.rows,
+    );
     return updateBatch(client, batchId, {
       status: "completed",
       lineCount: input.parseResult.parsed.lineCount,

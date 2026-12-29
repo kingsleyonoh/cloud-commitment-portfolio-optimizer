@@ -36,6 +36,18 @@ function validateIntegrationFlags(flags: IntegrationFlags): void {
   }
 }
 
+function assertNoUrlCredentials(rawUrl: string, key: string): string {
+  if (!rawUrl) return rawUrl;
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new EnvironmentValidationError(`${key} uses an unsupported URL protocol.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new EnvironmentValidationError(`${key} must not embed credentials in the URL.`);
+  }
+  return rawUrl;
+}
+
 export function parseIntegrations(source: EnvironmentSource): AppConfig["integrations"] {
   const flags = integrationFlags(source);
   const notificationKey = value(source, "NOTIFICATION_HUB_API_KEY");
@@ -54,22 +66,28 @@ export function parseIntegrations(source: EnvironmentSource): AppConfig["integra
   return {
     notificationHub: {
       enabled: flags.notification,
-      url: urlValue(source, "NOTIFICATION_HUB_URL", "http://localhost:3847", ["http:", "https:"]),
+      url: assertNoUrlCredentials(
+        urlValue(source, "NOTIFICATION_HUB_URL", "http://localhost:3847", ["http:", "https:"]),
+        "NOTIFICATION_HUB_URL",
+      ),
       apiKey: notificationKey,
     },
     workflowEngine: {
       enabled: flags.workflow,
-      url: urlValue(source, "WORKFLOW_ENGINE_URL", "https://workflows.kingsleyonoh.com", [
-        "http:",
-        "https:",
-      ]),
+      url: assertNoUrlCredentials(
+        urlValue(source, "WORKFLOW_ENGINE_URL", "https://workflows.kingsleyonoh.com", [
+          "http:",
+          "https:",
+        ]),
+        "WORKFLOW_ENGINE_URL",
+      ),
       apiKey: workflowKey,
       approvalWorkflowId: workflowId,
     },
     invoiceReconciliation: {
       enabled: flags.invoice,
       contractVerified: flags.invoiceVerified,
-      url: optionalUrl(source, "INVOICE_RECON_URL"),
+      url: assertNoUrlCredentials(optionalUrl(source, "INVOICE_RECON_URL"), "INVOICE_RECON_URL"),
       apiKey: invoiceKey,
     },
   };

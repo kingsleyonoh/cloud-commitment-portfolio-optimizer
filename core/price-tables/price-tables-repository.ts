@@ -49,6 +49,59 @@ export function createPriceTablesRepository(pool: Pool): PriceTablesRepository {
   };
 }
 
+const PRICE_ITEM_INSERT_BATCH_SIZE = 500;
+
+async function insertPriceTableItems(
+  client: PoolClient,
+  tenantId: string,
+  versionId: string,
+  input: PriceTableCreateInput,
+): Promise<void> {
+  for (let start = 0; start < input.items.length; start += PRICE_ITEM_INSERT_BATCH_SIZE) {
+    const chunk = input.items.slice(start, start + PRICE_ITEM_INSERT_BATCH_SIZE);
+    const skus = new Array<string>(chunk.length);
+    const regions = new Array<string>(chunk.length);
+    const termMonths = new Array<number>(chunk.length);
+    const paymentOptions = new Array<string>(chunk.length);
+    const hourlyRates = new Array<string>(chunk.length);
+    const upfronts = new Array<string>(chunk.length);
+    const coverageRules = new Array<string>(chunk.length);
+    for (let index = 0; index < chunk.length; index += 1) {
+      const item = chunk[index]!;
+      skus[index] = item.sku;
+      regions[index] = item.region;
+      termMonths[index] = item.termMonths;
+      paymentOptions[index] = item.paymentOption;
+      hourlyRates[index] = item.hourlyRateCents;
+      upfronts[index] = item.upfrontCents;
+      coverageRules[index] = JSON.stringify(item.coverageRules);
+    }
+    await client.query(
+      `INSERT INTO price_table_items
+         (tenant_id, price_table_version_id, provider, instrument, sku, region,
+          term_months, payment_option, hourly_rate_cents, upfront_cents, coverage_rules)
+       SELECT $1::uuid, $2::uuid, $3::text, $4::text, *
+         FROM unnest(
+           $5::text[], $6::text[], $7::int4[], $8::text[],
+           $9::bigint[], $10::bigint[], $11::jsonb[]
+         )`,
+      [
+        tenantId,
+        versionId,
+        input.provider,
+        input.instrument,
+        skus,
+        regions,
+        termMonths,
+        paymentOptions,
+        hourlyRates,
+        upfronts,
+        coverageRules,
+      ],
+    );
+  }
+}
+
 async function create(
   client: PoolClient,
   tenantId: string,
@@ -72,27 +125,7 @@ async function create(
     ],
   );
   const versionId = version.rows[0]!.id;
-  for (const item of input.items) {
-    await client.query(
-      `INSERT INTO price_table_items
-         (tenant_id, price_table_version_id, provider, instrument, sku, region,
-          term_months, payment_option, hourly_rate_cents, upfront_cents, coverage_rules)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::bigint, $10::bigint, $11::jsonb)`,
-      [
-        tenantId,
-        versionId,
-        input.provider,
-        input.instrument,
-        item.sku,
-        item.region,
-        item.termMonths,
-        item.paymentOption,
-        item.hourlyRateCents,
-        item.upfrontCents,
-        JSON.stringify(item.coverageRules),
-      ],
-    );
-  }
+  await insertPriceTableItems(client, tenantId, versionId, input);
   return (await getWithClient(client, tenantId, versionId))!;
 }
 

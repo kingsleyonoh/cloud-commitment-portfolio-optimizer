@@ -4,7 +4,7 @@ import type {
   ParsedSyntheticCsv,
   UsageLineItemInput,
 } from "./imports-types.js";
-import { parseCsv } from "./csv.js";
+import { CsvRowLimitError, parseCsv } from "./csv.js";
 
 const REQUIRED_COLUMNS = [
   "provider",
@@ -24,24 +24,46 @@ const REQUIRED_COLUMNS = [
 const REQUIRED_COLUMN_SET: ReadonlySet<string> = new Set(REQUIRED_COLUMNS);
 const DECIMAL_8_PATTERN = /^(?:0|[1-9][0-9]{0,19})\.[0-9]{8}$/u;
 const UNSIGNED_INTEGER_PATTERN = /^(?:0|[1-9][0-9]{0,18})$/u;
+const DEFAULT_MAX_IMPORT_ROWS = 100_000;
+const MAX_TAGS_JSON_LENGTH = 16_384;
+const FORBIDDEN_TAG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export interface SyntheticCsvImportParseOptions {
+  maxRows?: number;
+}
 
 export function parseSyntheticCsvImport(
   bytes: Buffer,
   accountProvider: "aws" | "azure" | "gcp",
   controlTotals: readonly ImportControlTotal[],
+  options: SyntheticCsvImportParseOptions = {},
 ): ImportParseResult {
+  const maxRows = options.maxRows ?? DEFAULT_MAX_IMPORT_ROWS;
   const text = bytes.toString("utf8");
-  const records = parseCsv(text);
+  let records: string[][];
+  try {
+    records = parseCsv(text, { maxRows: maxRows + 1 });
+  } catch (error) {
+    if (error instanceof CsvRowLimitError) {
+      return quarantine(
+        0,
+        "IMPORT_ROW_LIMIT_EXCEEDED",
+        `Synthetic CSV exceeds the maximum allowed ${maxRows} rows.`,
+      );
+    }
+    throw error;
+  }
   if (records.length < 2) return quarantine(0, "IMPORT_EMPTY", "Synthetic CSV has no usage rows.");
   const [header = [], ...rows] = records;
   const headerValidation = validateHeader(header);
   if (headerValidation.kind === "quarantined") {
     return { ...headerValidation, lineCount: rows.length };
   }
+  const headerIndex = buildHeaderIndex(header);
   const parsedRows: UsageLineItemInput[] = [];
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index] ?? [];
-    const parsed = parseUsageRow(header, row, index + 2, accountProvider);
+    const parsed = parseUsageRow(headerIndex, row, index + 2, accountProvider);
     if (parsed.kind === "quarantined") return { ...parsed, lineCount: rows.length };
     parsedRows.push(parsed.row);
   }
@@ -88,8 +110,17 @@ function validateHeader(header: readonly string[]):
   };
 }
 
+function buildHeaderIndex(header: readonly string[]): ReadonlyMap<string, number> {
+  const indexMap = new Map<string, number>();
+  for (let index = 0; index < header.length; index += 1) {
+    const column = header[index]!;
+    if (!indexMap.has(column)) indexMap.set(column, index);
+  }
+  return indexMap;
+}
+
 function parseUsageRow(
-  header: readonly string[],
+  headerIndex: ReadonlyMap<string, number>,
   row: readonly string[],
   line: number,
   accountProvider: "aws" | "azure" | "gcp",
@@ -101,7 +132,10 @@ function parseUsageRow(
       parserWarnings: readonly Record<string, unknown>[];
     }> {
   try {
-    const value = (column: (typeof REQUIRED_COLUMNS)[number]) => row[header.indexOf(column)] ?? "";
+    const value = (column: (typeof REQUIRED_COLUMNS)[number]) => {
+      const idx = headerIndex.get(column);
+      return idx === undefined ? "" : (row[idx] ?? "");
+    };
     const provider = value("provider");
     if (provider !== "aws" && provider !== "azure" && provider !== "gcp") {
       return rowError(line, "provider");
@@ -237,9 +271,20 @@ function parseTags(value: string): Record<string, unknown> | null {
   try {
     const parsed: unknown = JSON.parse(value);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const encoded = JSON.stringify(parsed);
-    if (/password|secret|token|credential/iu.test(encoded)) return null;
-    return Object.freeze({ ...(parsed as Record<string, unknown>) });
+    const record = parsed as Record<string, unknown>;
+    const sanitized: Record<string, unknown> = {};
+    for (const key of Object.keys(record)) {
+      if (FORBIDDEN_TAG_KEYS.has(key)) return null;
+      sanitized[key] = record[key];
+    }
+    const encoded = JSON.stringify(sanitized);
+    if (
+      encoded.length > MAX_TAGS_JSON_LENGTH ||
+      /password|secret|token|credential/iu.test(encoded)
+    ) {
+      return null;
+    }
+    return Object.freeze(sanitized);
   } catch {
     return null;
   }

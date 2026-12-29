@@ -146,11 +146,20 @@ function replayBaseline(
   discountBps: bigint,
 ): ReplayResult {
   const monthlyResults: ReplayMonth[] = [];
-  const priorActuals: bigint[] = [];
-  for (const month of months) {
-    const commitment = commitmentForBaseline(baseline, priorActuals);
+  let priorSum = 0n;
+  let priorCount = 0;
+  let lastActual = 0n;
+  let onDemand = 0n;
+  let realized = 0n;
+  let simulated = 0n;
+  let totalSavings = 0n;
+  let totalRegret = 0n;
+  for (let index = 0; index < months.length; index += 1) {
+    const month = months[index]!;
+    const commitment = commitmentForBaseline(baseline, priorCount, priorSum, lastActual);
     const simulatedMonthCost = simulatedCost(month.onDemandCostCents, commitment, discountBps);
     const savings = month.onDemandCostCents - simulatedMonthCost;
+    const regret = savings < 0n ? -savings : 0n;
     monthlyResults.push({
       month: month.month,
       on_demand_cost_cents: month.onDemandCostCents.toString(),
@@ -158,35 +167,44 @@ function replayBaseline(
       simulated_commitment_cents: commitment.toString(),
       simulated_cost_cents: simulatedMonthCost.toString(),
       simulated_savings_cents: savings.toString(),
-      regret_cents: savings < 0n ? (-savings).toString() : "0",
+      regret_cents: regret.toString(),
       decision_inputs: {
-        prior_months_seen: priorActuals.length,
-        latest_visible_month: months[monthlyResults.length - 1]?.month ?? null,
+        prior_months_seen: priorCount,
+        latest_visible_month: index > 0 ? months[index - 1]!.month : null,
       },
     });
-    priorActuals.push(month.onDemandCostCents);
+    priorSum += month.onDemandCostCents;
+    priorCount += 1;
+    lastActual = month.onDemandCostCents;
+    onDemand += month.onDemandCostCents;
+    realized += month.realizedCostCents;
+    simulated += simulatedMonthCost;
+    totalSavings += savings;
+    totalRegret += regret;
   }
-  const onDemand = total(months.map((month) => month.onDemandCostCents));
-  const realized = total(months.map((month) => month.realizedCostCents));
-  const simulated = total(monthlyResults.map((month) => BigInt(month.simulated_cost_cents)));
-  const savings = total(monthlyResults.map((month) => BigInt(month.simulated_savings_cents)));
-  const regret = total(monthlyResults.map((month) => BigInt(month.regret_cents)));
   return {
     baseline,
     total_on_demand_cost_cents: onDemand.toString(),
     total_realized_cost_cents: realized.toString(),
     simulated_total_cost_cents: simulated.toString(),
-    simulated_savings_cents: savings.toString(),
-    regret_cents: regret.toString(),
-    downside_loss_cents: regret.toString(),
+    simulated_savings_cents: totalSavings.toString(),
+    regret_cents: totalRegret.toString(),
+    downside_loss_cents: totalRegret.toString(),
     monthly_results: monthlyResults,
   };
 }
 
-function commitmentForBaseline(baseline: ReplayBaseline, priorActuals: readonly bigint[]): bigint {
-  if (baseline === "no_commitment" || priorActuals.length === 0) return 0n;
-  const prior = baseline === "last_month_steady_state" ? priorActuals.at(-1)! : mean(priorActuals);
-  return baseline === "seventy_percent_utilization" ? (prior * 70n) / 100n : prior;
+function commitmentForBaseline(
+  baseline: ReplayBaseline,
+  priorCount: number,
+  priorSum: bigint,
+  lastActual: bigint,
+): bigint {
+  if (baseline === "no_commitment" || priorCount === 0) return 0n;
+  if (baseline === "last_month_steady_state") return lastActual;
+  const count = BigInt(priorCount);
+  const average = (priorSum + count / 2n) / count;
+  return (average * 70n) / 100n;
 }
 
 function simulatedCost(
@@ -239,8 +257,11 @@ function reportSnapshot(artifact: BacktestArtifact): Record<string, unknown> {
   };
 }
 
+const MAX_BACKTEST_ARTIFACT_BYTES = 32 * 1024 * 1024;
+
 async function readJson(objectStore: ObjectStore, key: string): Promise<Record<string, unknown>> {
-  const parsed = JSON.parse((await objectStore.get(key)).toString("utf8")) as unknown;
+  const raw = await objectStore.get(key, { maxBytes: MAX_BACKTEST_ARTIFACT_BYTES });
+  const parsed = JSON.parse(raw.toString("utf8")) as unknown;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
   return parsed as Record<string, unknown>;
 }
@@ -251,12 +272,6 @@ function bytes(payload: Record<string, unknown>): Uint8Array {
 
 function total(values: readonly bigint[]): bigint {
   return values.reduce((sum, value) => sum + value, 0n);
-}
-
-function mean(values: readonly bigint[]): bigint {
-  const sum = total(values);
-  const count = BigInt(values.length);
-  return (sum + count / 2n) / count;
 }
 
 function objectAt(source: Record<string, unknown>, key: string): Record<string, unknown> {
