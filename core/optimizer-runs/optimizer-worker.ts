@@ -1,3 +1,4 @@
+import { AppError } from "../shared/errors.js";
 import type { ObjectStore } from "../shared/objectStore.js";
 import type { OptimizerRunsRepository } from "./optimizer-runs-repository.js";
 import type {
@@ -128,7 +129,12 @@ async function processNext(
       recommendationCount: 1,
     };
   } catch (error) {
-    const code = error instanceof OptimizerLimitError ? error.code : "OPTIMIZER_WORKER_FAILED";
+    const code =
+      error instanceof OptimizerLimitError
+        ? error.code
+        : error instanceof AppError && error.code === "OBJECT_TOO_LARGE"
+          ? "OPTIMIZER_ARTIFACT_TOO_LARGE"
+          : "OPTIMIZER_WORKER_FAILED";
     await repository.failOptimizerRun(run.id, code);
     return {
       processed: true,
@@ -560,7 +566,18 @@ async function readJson(
   key: string,
   maxBytes: number,
 ): Promise<Record<string, unknown>> {
-  const raw = await objectStore.get(key, { maxBytes });
+  let raw: Buffer;
+  try {
+    raw = await objectStore.get(key, { maxBytes });
+  } catch (error) {
+    if (error instanceof AppError && error.code === "OBJECT_TOO_LARGE") {
+      throw new OptimizerLimitError(
+        "OPTIMIZER_ARTIFACT_TOO_LARGE",
+        "Optimizer input artifact exceeds maximum size.",
+      );
+    }
+    throw error;
+  }
   if (raw.byteLength > maxBytes) {
     throw new OptimizerLimitError(
       "OPTIMIZER_ARTIFACT_TOO_LARGE",

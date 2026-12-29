@@ -23,6 +23,7 @@ const REQUIRED_COLUMN_SET: ReadonlySet<string> = new Set(REQUIRED_COLUMNS);
 const DECIMAL_8_PATTERN = /^(?:0|[1-9][0-9]{0,19})\.[0-9]{8}$/u;
 const MONEY_PATTERN = /^(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,10})?$/u;
 const DEFAULT_MAX_IMPORT_ROWS = 100_000;
+const MAX_TAGS_JSON_LENGTH = 16_384;
 const FORBIDDEN_TAG_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const TAG_PREFIX = "resourceTags/user:";
 
@@ -215,6 +216,7 @@ function tags(
     if (/password|secret|token|credential/iu.test(`${column.name}:${raw}`)) return null;
     result[column.name] = raw;
   }
+  if (tagColumns.length > 0 && JSON.stringify(result).length > MAX_TAGS_JSON_LENGTH) return null;
   return Object.freeze(result);
 }
 

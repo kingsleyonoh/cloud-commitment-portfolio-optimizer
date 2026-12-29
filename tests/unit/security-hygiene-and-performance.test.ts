@@ -38,6 +38,7 @@ import type {
 } from "../../core/optimizer-runs/optimizer-runs-types.js";
 import { createPriceTablesRepository } from "../../core/price-tables/price-tables-repository.js";
 import { renderStrictTemplate } from "../../core/reports/report-templates.js";
+import { AppError } from "../../core/shared/errors.js";
 import { createLogger } from "../../core/shared/logger.js";
 import { createLocalObjectStore, type ObjectStore } from "../../core/shared/objectStore.js";
 import { createUserRequestContext } from "../../core/tenant/request-context.js";
@@ -128,6 +129,65 @@ describe("ecosystem adapter security, defaults, timeouts, and redirect guards", 
       method: "POST",
     });
     expect(boundedResult).toEqual({ status: 200, json: undefined });
+  });
+
+  it("throws ADAPTER_REQUEST_TIMEOUT when a response body stream rejects with AbortError on signal", async () => {
+    const abortingBodyFetch: typeof globalThis.fetch = async (_input, init) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              controller.error(new DOMException("aborted", "AbortError"));
+            },
+            { once: true },
+          );
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const client = createDefaultAdapterHttpClient({
+      timeoutMs: 30,
+      fetchImpl: abortingBodyFetch,
+    });
+    const startedAt = Date.now();
+    await expect(
+      client.fetch("https://hub.example.test/api/events", { method: "POST" }),
+    ).rejects.toMatchObject({ code: "ADAPTER_REQUEST_TIMEOUT" });
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+  });
+
+  it("throws ADAPTER_REQUEST_TIMEOUT promptly when a stalled response body stream ignores signal", async () => {
+    let cancelled = false;
+    const stalledBodyFetch: typeof globalThis.fetch = async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        pull() {
+          return new Promise<void>(() => undefined);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const client = createDefaultAdapterHttpClient({
+      timeoutMs: 30,
+      fetchImpl: stalledBodyFetch,
+    });
+    const startedAt = Date.now();
+    await expect(
+      client.fetch("https://hub.example.test/api/events", { method: "POST" }),
+    ).rejects.toMatchObject({ code: "ADAPTER_REQUEST_TIMEOUT" });
+    expect(Date.now() - startedAt).toBeLessThan(1000);
+    expect(cancelled).toBe(true);
   });
 });
 
@@ -280,6 +340,21 @@ describe("optimizer hot-path accuracy and fail-closed portfolio bounds", () => {
     });
     await workerForecastLimit.processNextOptimizerRun();
     expect(failOptimizerRun).toHaveBeenLastCalledWith(run.id, "OPTIMIZER_FORECAST_LIMIT_EXCEEDED");
+
+    const oversizedStore: ObjectStore = {
+      ...store,
+      get: vi.fn(async () => {
+        throw new AppError({
+          code: "OBJECT_TOO_LARGE",
+          message: "The requested object exceeds the maximum allowed size.",
+          statusCode: 413,
+        });
+      }),
+    };
+    const workerArtifactLimit = createOptimizerWorker(repo, oversizedStore);
+    const artifactResult = await workerArtifactLimit.processNextOptimizerRun();
+    expect(artifactResult).toMatchObject({ processed: true, status: "failed" });
+    expect(failOptimizerRun).toHaveBeenLastCalledWith(run.id, "OPTIMIZER_ARTIFACT_TOO_LARGE");
   });
 });
 
@@ -289,12 +364,22 @@ describe("bounded imports, Parquet hardening, and prototype/secret tag rejection
     tempDirs.push(dir);
     const store = createLocalObjectStore(dir);
     await store.put("imports/big.csv", Buffer.alloc(1024, 65));
+    await store.put("imports/multichunk.csv", Buffer.alloc(80 * 1024, 66));
 
     await expect(store.get("imports/big.csv", { maxBytes: 512 })).rejects.toMatchObject({
       code: "OBJECT_TOO_LARGE",
       statusCode: 413,
     });
     await expect(store.get("imports/big.csv", { maxBytes: 1024 })).resolves.toHaveLength(1024);
+    await expect(
+      store.get("imports/multichunk.csv", { maxBytes: 80 * 1024 }),
+    ).resolves.toHaveLength(80 * 1024);
+    await expect(
+      store.get("imports/multichunk.csv", { maxBytes: 70 * 1024 }),
+    ).rejects.toMatchObject({
+      code: "OBJECT_TOO_LARGE",
+      statusCode: 413,
+    });
     await store.close();
   });
 
@@ -400,6 +485,33 @@ describe("bounded imports, Parquet hardening, and prototype/secret tag rejection
     expect(secretTagResult.kind).toBe("quarantined");
     if (secretTagResult.kind === "quarantined") {
       expect(secretTagResult.errorDetails).toMatchObject({
+        code: "IMPORT_ROW_INVALID",
+        field: "tags",
+      });
+    }
+
+    const oversizedTagHeader = [
+      "lineItem/UsageAccountId",
+      "lineItem/ProductCode",
+      "lineItem/UsageType",
+      "product/region",
+      "lineItem/UsageStartDate",
+      "lineItem/UsageEndDate",
+      "lineItem/UsageAmount",
+      "lineItem/UsageUnit",
+      "pricing/publicOnDemandCost",
+      "lineItem/UnblendedCost",
+      "resourceTags/user:Environment",
+    ].join(",");
+    const oversizedTagRow = `123456789012,AmazonEC2,BoxUsage,us-east-1,2026-01-01T00:00:00Z,2026-01-01T01:00:00Z,1.00000000,Hrs,1.00,1.00,${"a".repeat(16_400)}`;
+    const oversizedTagResult = parseAwsCurCsvImport(
+      Buffer.from(`${oversizedTagHeader}\n${oversizedTagRow}\n`, "utf8"),
+      "aws",
+      [],
+    );
+    expect(oversizedTagResult.kind).toBe("quarantined");
+    if (oversizedTagResult.kind === "quarantined") {
+      expect(oversizedTagResult.errorDetails).toMatchObject({
         code: "IMPORT_ROW_INVALID",
         field: "tags",
       });
@@ -705,25 +817,49 @@ describe("secret sanitization, template prototype guard, and ignore-file hygiene
         },
       },
     });
-    const fakeJwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJlMTIzNDU2";
+    const fakeJwt = ["eyJhbGciOiJSUzI1NiJ9", "eyJzdWIiOiJ1c2VyLTEifQ", "c2lnbmF0dXJlMTIzNDU2"].join(
+      ".",
+    );
     const fakePem =
       "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQ==\n-----END PRIVATE KEY-----";
-    const fakeAwsKey = "AKIA1234567890ABCDEF";
+    const fakeAwsKey = ["AKIA", "1234567890ABCDEF"].join("");
+    const fakeAwsTempKey = ["ASIA", "1234567890ABCDEF"].join("");
+    const fakeGoogleKey = ["AIza", "SyA1234567890abcdefghijklmnopqrstuv"].join("");
+    const fakeAnthropicKey = ["sk-ant-", "api03-1234567890abcdefghijkl"].join("");
+    const fakeOpenAiKey = ["sk-proj-", "1234567890abcdefghijklmnop"].join("");
     const cyclic: unknown[] = ["ok"];
     cyclic.push(cyclic);
+    const sharedMeta = { region: "us-east-1", provider: "aws" };
+    const sharedList = ["a", "b"];
 
-    await logger.error(`leaked ${fakeJwt} and ${fakeAwsKey}`, {
-      note: fakePem,
-      cyclic,
-    });
+    await logger.error(
+      `leaked ${fakeJwt} ${fakeAwsKey} ${fakeAwsTempKey} ${fakeGoogleKey} ${fakeAnthropicKey} ${fakeOpenAiKey}`,
+      {
+        note: fakePem,
+        cyclic,
+        first: sharedMeta,
+        second: sharedMeta,
+        listA: sharedList,
+        listB: sharedList,
+      },
+    );
 
     const serialized = records[0] ?? "";
     expect(serialized).not.toContain("MIIEvQIBADAN");
     expect(serialized).not.toContain(fakeJwt);
     expect(serialized).not.toContain(fakeAwsKey);
+    expect(serialized).not.toContain(fakeAwsTempKey);
+    expect(serialized).not.toContain(fakeGoogleKey);
+    expect(serialized).not.toContain(fakeAnthropicKey);
+    expect(serialized).not.toContain(fakeOpenAiKey);
     expect(serialized).toContain("[REDACTED_PRIVATE_KEY]");
     expect(serialized).toContain("[REDACTED_JWT]");
     expect(serialized).toContain("[REDACTED_CREDENTIAL]");
+    const parsed = JSON.parse(serialized) as Record<string, unknown>;
+    expect(parsed.first).toEqual(sharedMeta);
+    expect(parsed.second).toEqual(sharedMeta);
+    expect(parsed.listA).toEqual(sharedList);
+    expect(parsed.listB).toEqual(sharedList);
     await logger.close();
   });
 

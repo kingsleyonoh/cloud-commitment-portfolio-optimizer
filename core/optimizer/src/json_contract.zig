@@ -8,6 +8,7 @@ pub fn parseCanonical(allocator: std.mem.Allocator, input: []const u8) !Parsed {
     if (input[input.len - 1] != '\n' or input[input.len - 2] == '\n') return error.InvalidRequest;
     if (std.mem.indexOfScalar(u8, input, '\r') != null) return error.InvalidRequest;
     const body = input[0 .. input.len - 1];
+    try validateJsonDepth(allocator, body);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
         return error.InvalidRequest;
     };
@@ -19,6 +20,30 @@ pub fn parseCanonical(allocator: std.mem.Allocator, input: []const u8) !Parsed {
     try writeCanonical(parsed.value, canonical.writer(), 0);
     if (!std.mem.eql(u8, body, canonical.items)) return error.InvalidRequest;
     return parsed;
+}
+
+fn validateJsonDepth(allocator: std.mem.Allocator, body: []const u8) !void {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, body);
+    defer scanner.deinit();
+    var depth: usize = 0;
+    while (true) {
+        const token = scanner.next() catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidRequest,
+        };
+        switch (token) {
+            .object_begin, .array_begin => {
+                depth += 1;
+                if (depth > max_json_depth) return error.DepthLimitExceeded;
+            },
+            .object_end, .array_end => {
+                if (depth == 0) return error.InvalidRequest;
+                depth -= 1;
+            },
+            .end_of_document => break,
+            else => {},
+        }
+    }
 }
 
 pub fn exactObject(value: std.json.Value, keys: []const []const u8) bool {

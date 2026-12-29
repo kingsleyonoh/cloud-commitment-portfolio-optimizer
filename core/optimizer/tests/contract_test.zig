@@ -44,3 +44,15 @@ test "deeply nested JSON payloads fail closed without stack overflow" {
     try nested.append('\n');
     try expectOutcome(nested.items, 2, expected);
 }
+
+test "50000-level nested JSON payload fails closed before recursive parse" {
+    const expected = "{\"contract_version\":\"economic-kernel-cli/v1\",\"error\":{\"code\":\"INVALID_REQUEST\",\"message\":\"Request does not match the canonical CLI contract.\"},\"ok\":false,\"request_id\":null}\n";
+    const depth: usize = 50_000;
+    var nested = std.ArrayList(u8).init(std.testing.allocator);
+    defer nested.deinit();
+    try nested.ensureTotalCapacity(depth * 2 + 1);
+    try nested.appendNTimes('[', depth);
+    try nested.appendNTimes(']', depth);
+    try nested.append('\n');
+    try expectOutcome(nested.items, 2, expected);
+}

@@ -57,7 +57,12 @@ export function createDefaultAdapterHttpClient(
           redirect: "error",
           signal: controller.signal,
         });
-        const json = await readBoundedJson(response, maxResponseBytes);
+        const json = await readBoundedJson(
+          response,
+          maxResponseBytes,
+          controller.signal,
+          () => timedOut,
+        );
         return { status: response.status, json };
       } catch (error) {
         if (timedOut) {
@@ -82,22 +87,86 @@ class AdapterTransportError extends Error {
   }
 }
 
-async function readBoundedJson(response: Response, maxBytes: number): Promise<unknown> {
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    (error as { name?: unknown }).name === "AbortError"
+  );
+}
+
+function transportAbortError(signal: AbortSignal, timedOut: boolean): Error {
+  if (timedOut) return new AdapterTransportError("ADAPTER_REQUEST_TIMEOUT");
+  if (signal.reason instanceof Error) return signal.reason;
+  return new DOMException("The operation was aborted.", "AbortError");
+}
+
+async function raceWithSignal<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+  isTimedOut: () => boolean,
+): Promise<T> {
+  if (signal.aborted) {
+    throw transportAbortError(signal, isTimedOut());
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(transportAbortError(signal, isTimedOut()));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  abortPromise.catch(() => undefined);
+  try {
+    return await Promise.race([operation(), abortPromise]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+async function readBoundedJson(
+  response: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+  isTimedOut: () => boolean,
+): Promise<unknown> {
+  if (signal.aborted) {
+    throw transportAbortError(signal, isTimedOut());
+  }
   if (!response.body) {
     try {
-      const text = await response.text();
+      const text = await raceWithSignal(() => response.text(), signal, isTimedOut);
       if (Buffer.byteLength(text, "utf8") > maxBytes) return undefined;
       return text ? (JSON.parse(text) as unknown) : undefined;
-    } catch {
+    } catch (error) {
+      if (isTimedOut()) throw new AdapterTransportError("ADAPTER_REQUEST_TIMEOUT");
+      if (signal.aborted || isAbortError(error)) throw error;
       return undefined;
     }
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      reject(transportAbortError(signal, isTimedOut()));
+      void reader.cancel().catch(() => undefined);
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  abortPromise.catch(() => undefined);
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), abortPromise]);
+      if (signal.aborted || isTimedOut()) {
+        throw transportAbortError(signal, isTimedOut());
+      }
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
@@ -106,8 +175,23 @@ async function readBoundedJson(response: Response, maxBytes: number): Promise<un
       }
       chunks.push(value);
     }
-  } catch {
+  } catch (error) {
+    if (isTimedOut()) {
+      throw new AdapterTransportError("ADAPTER_REQUEST_TIMEOUT");
+    }
+    if (signal.aborted || isAbortError(error)) {
+      throw error;
+    }
     return undefined;
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // Pending read on a cancelled stalled stream cannot release lock immediately.
+    }
   }
   if (total === 0) return undefined;
   try {

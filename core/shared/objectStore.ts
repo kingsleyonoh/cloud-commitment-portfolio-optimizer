@@ -102,6 +102,8 @@ async function localObjectHealth(state: LocalObjectStoreState): Promise<ObjectSt
   return { ready: true };
 }
 
+const READ_CHUNK_BYTES = 64 * 1024;
+
 async function readObjectFile(path: string, maxBytes?: number): Promise<Buffer> {
   const noFollow =
     "O_NOFOLLOW" in constants
@@ -110,16 +112,45 @@ async function readObjectFile(path: string, maxBytes?: number): Promise<Buffer> 
   const file = await open(path, constants.O_RDONLY | noFollow);
   try {
     const [opened, current] = await Promise.all([file.stat(), lstat(path)]);
-    if (current.isSymbolicLink() || opened.dev !== current.dev || opened.ino !== current.ino) {
+    if (
+      current.isSymbolicLink() ||
+      !opened.isFile() ||
+      opened.dev !== current.dev ||
+      opened.ino !== current.ino
+    ) {
       throw objectPathChanged();
     }
-    if (maxBytes !== undefined && opened.size > maxBytes) {
-      throw objectTooLarge();
+    if (maxBytes !== undefined) {
+      if (opened.size > maxBytes) {
+        throw objectTooLarge();
+      }
+      return await readBoundedFile(file, maxBytes);
     }
     return await file.readFile();
   } finally {
     await file.close();
   }
+}
+
+async function readBoundedFile(
+  file: Awaited<ReturnType<typeof open>>,
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (true) {
+    const remaining = maxBytes - total;
+    const chunkSize = Math.min(READ_CHUNK_BYTES, remaining + 1);
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const { bytesRead } = await file.read(buffer, 0, chunkSize, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw objectTooLarge();
+    }
+    chunks.push(bytesRead === chunkSize ? buffer : buffer.subarray(0, bytesRead));
+  }
+  return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
 }
 
 async function verifyWritable(root: string): Promise<void> {
